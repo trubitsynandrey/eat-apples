@@ -20,6 +20,7 @@ const MOUTH_PAINT_COLOR = "rgba(16, 185, 129, 0.35)";
 export default function App() {
   const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null);
   const [canvasEl, setCanvasEl] = useState<HTMLCanvasElement | null>(null);
+  const [eatenCount, setEatenCount] = useState(0);
   const animationRef = useRef<number | null>(null);
   const landmarksRef = useRef<Keypoint[] | null>(null);
   const applesRef = useRef<
@@ -28,6 +29,9 @@ export default function App() {
   const lastFrameTimeRef = useRef<number | null>(null);
   const mouthOpenRef = useRef(false);
   const mouthPaintUntilRef = useRef<number | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const lastChewTimeRef = useRef(0);
+  const lastYamTimeRef = useRef(0);
 
   const handleReady = useCallback(
     (video: HTMLVideoElement | null, canvas: HTMLCanvasElement | null) => {
@@ -83,6 +87,7 @@ export default function App() {
         const isOpen = mouth.openRatio > MOUTH_OPEN_THRESHOLD;
         if (isOpen && !mouthOpenRef.current) {
           mouthPaintUntilRef.current = now + MOUTH_OPEN_HOLD_MS;
+          playYam(audioCtxRef, lastYamTimeRef);
         }
         mouthOpenRef.current = isOpen;
         if (mouthPaintUntilRef.current && now <= mouthPaintUntilRef.current) {
@@ -110,10 +115,23 @@ export default function App() {
       }
 
       const remainingApples: { x: number; y: number; vy: number; r: number; seed: number }[] = [];
+      let eatenThisFrame = 0;
+      const eatZone =
+        mouthPaintUntilRef.current && now <= mouthPaintUntilRef.current && mouth
+          ? { x: mouth.centerX, y: mouth.centerY, r: mouth.width * 0.7 }
+          : null;
 
       applesRef.current.forEach((apple) => {
         apple.vy += APPLE_GRAVITY * delta;
         apple.y += apple.vy * delta;
+
+        if (eatZone) {
+          const dist = Math.hypot(apple.x - eatZone.x, apple.y - eatZone.y);
+          if (dist <= apple.r + eatZone.r) {
+            eatenThisFrame += 1;
+            return;
+          }
+        }
 
         ctx.fillStyle = APPLE_COLOR;
         ctx.beginPath();
@@ -149,6 +167,10 @@ export default function App() {
       applesRef.current = remainingApples.filter(
         (apple) => apple.y - apple.r < canvasEl.height + 40
       );
+      if (eatenThisFrame > 0) {
+        setEatenCount((prev) => prev + eatenThisFrame);
+        playChew(audioCtxRef, lastChewTimeRef, eatenThisFrame);
+      }
 
       animationRef.current = requestAnimationFrame(loop);
     };
@@ -163,6 +185,10 @@ export default function App() {
     <div className="app">
       <div className="stage">
         <Camera onReady={handleReady} />
+        <div className="eat-counter">
+          <div className="label">Eaten</div>
+          <div className="value">{eatenCount}</div>
+        </div>
       </div>
       <div className="hud">
         <div className="panel">
@@ -176,6 +202,119 @@ export default function App() {
       </div>
     </div>
   );
+}
+
+function playChew(
+  audioCtxRef: React.MutableRefObject<AudioContext | null>,
+  lastChewTimeRef: React.MutableRefObject<number>,
+  count: number
+) {
+  const now = performance.now();
+  if (now - lastChewTimeRef.current < 120) return;
+  lastChewTimeRef.current = now;
+
+  const AudioContextCtor =
+    window.AudioContext || (window as typeof window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioContextCtor) return;
+
+  if (!audioCtxRef.current) {
+    audioCtxRef.current = new AudioContextCtor();
+  }
+  const ctx = audioCtxRef.current;
+  if (ctx.state === "suspended") {
+    void ctx.resume();
+  }
+
+  const t0 = ctx.currentTime;
+  const chewCount = Math.min(3, count);
+
+  for (let i = 0; i < chewCount; i += 1) {
+    const t = t0 + i * 0.09;
+
+    const osc = ctx.createOscillator();
+    osc.type = "square";
+    osc.frequency.setValueAtTime(180, t);
+    osc.frequency.exponentialRampToValueAtTime(80, t + 0.08);
+
+    const noise = ctx.createBufferSource();
+    const buffer = ctx.createBuffer(1, Math.floor(ctx.sampleRate * 0.08), ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let j = 0; j < data.length; j += 1) {
+      data[j] = (Math.random() * 2 - 1) * 0.6;
+    }
+    noise.buffer = buffer;
+
+    const noiseFilter = ctx.createBiquadFilter();
+    noiseFilter.type = "lowpass";
+    noiseFilter.frequency.setValueAtTime(700, t);
+    noiseFilter.frequency.exponentialRampToValueAtTime(300, t + 0.08);
+
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.0001, t);
+    gain.gain.exponentialRampToValueAtTime(0.35, t + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.09);
+
+    osc.connect(gain);
+    noise.connect(noiseFilter);
+    noiseFilter.connect(gain);
+    gain.connect(ctx.destination);
+
+    osc.start(t);
+    osc.stop(t + 0.09);
+    noise.start(t);
+    noise.stop(t + 0.09);
+  }
+}
+
+function playYam(
+  audioCtxRef: React.MutableRefObject<AudioContext | null>,
+  lastYamTimeRef: React.MutableRefObject<number>
+) {
+  const now = performance.now();
+  if (now - lastYamTimeRef.current < 300) return;
+  lastYamTimeRef.current = now;
+
+  const AudioContextCtor =
+    window.AudioContext || (window as typeof window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioContextCtor) return;
+
+  if (!audioCtxRef.current) {
+    audioCtxRef.current = new AudioContextCtor();
+  }
+  const ctx = audioCtxRef.current;
+  if (ctx.state === "suspended") {
+    void ctx.resume();
+  }
+
+  const t0 = ctx.currentTime;
+  const osc = ctx.createOscillator();
+  osc.type = "sawtooth";
+  osc.frequency.setValueAtTime(170, t0);
+  osc.frequency.exponentialRampToValueAtTime(135, t0 + 0.18);
+
+  const formant1 = ctx.createBiquadFilter();
+  formant1.type = "bandpass";
+  formant1.frequency.setValueAtTime(700, t0);
+  formant1.Q.value = 7;
+
+  const formant2 = ctx.createBiquadFilter();
+  formant2.type = "bandpass";
+  formant2.frequency.setValueAtTime(1200, t0);
+  formant2.Q.value = 8;
+
+  const gain = ctx.createGain();
+  gain.gain.setValueAtTime(0.0001, t0);
+  gain.gain.exponentialRampToValueAtTime(0.35, t0 + 0.02);
+  gain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.22);
+
+  osc.connect(formant1);
+  osc.connect(formant2);
+  formant1.connect(gain);
+  formant2.connect(gain);
+  gain.connect(ctx.destination);
+
+  osc.start(t0);
+  osc.stop(t0 + 0.25);
 }
 
 function getMouthMetrics(landmarks: Keypoint[]): {
